@@ -157,6 +157,8 @@ class Kokkos::Impl::ParallelReduce<CombinedFunctorReducerType,
           m_result_ptr_device_accessible
               ? static_cast<sycl::global_ptr<value_type>>(m_result_ptr)
               : static_cast<sycl::global_ptr<value_type>>(host_result_ptr);
+      const bool separate_final_reduction =
+          SYCLReduction::requires_separate_final_reduction(q);
       auto scratch_flags = static_cast<sycl::global_ptr<unsigned int>>(
           instance.scratch_flags(sizeof(unsigned int)));
 
@@ -226,7 +228,9 @@ class Kokkos::Impl::ParallelReduce<CombinedFunctorReducerType,
                                    sycl::memory_scope::device,
                                    sycl::access::address_space::global_space>
                       scratch_flags_ref(*scratch_flags);
-                  num_teams_done[0] = ++scratch_flags_ref;
+                  num_teams_done[0] = separate_final_reduction && n_wgroups > 1
+                                          ? 0u
+                                          : ++scratch_flags_ref;
                 }
                 sycl::group_barrier(item.get_group());
                 if (num_teams_done[0] == n_wgroups) {
@@ -272,7 +276,9 @@ class Kokkos::Impl::ParallelReduce<CombinedFunctorReducerType,
                                    sycl::memory_scope::device,
                                    sycl::access::address_space::global_space>
                       scratch_flags_ref(*scratch_flags);
-                  num_teams_done[0] = ++scratch_flags_ref;
+                  num_teams_done[0] = separate_final_reduction && n_wgroups > 1
+                                          ? 0u
+                                          : ++scratch_flags_ref;
                 }
                 sycl::group_barrier(item.get_group());
                 if (num_teams_done[0] == n_wgroups) {
@@ -302,6 +308,10 @@ class Kokkos::Impl::ParallelReduce<CombinedFunctorReducerType,
 #endif
       {
         last_reduction_event = q.submit(cgh_lambda);
+        if (separate_final_reduction && n_wgroups > 1)
+          last_reduction_event = SYCLReduction::final_reduction(
+              q, last_reduction_event, functor_reducer_wrapper, results_ptr,
+              device_accessible_result_ptr, value_count, n_wgroups);
 #ifndef KOKKOS_IMPL_SYCL_USE_IN_ORDER_QUEUES
         q.ext_oneapi_submit_barrier(
             std::vector<sycl::event>{last_reduction_event});

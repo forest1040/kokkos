@@ -117,7 +117,10 @@ class Kokkos::Impl::ParallelReduce<
       // workgroups separately, write the workgroup results back to global
       // memory and recurse until only one workgroup does the reduction and thus
       // gets the final value.
-      auto scratch_flags = static_cast<sycl::global_ptr<unsigned int>>(
+      const bool separate_final_reduction =
+          SYCLReduction::requires_separate_final_reduction(q);
+      std::size_t partial_count = 0;
+      auto scratch_flags        = static_cast<sycl::global_ptr<unsigned int>>(
           instance.scratch_flags(sizeof(unsigned int)));
 
       auto reduction_lambda_factory =
@@ -165,7 +168,9 @@ class Kokkos::Impl::ParallelReduce<
                                    sycl::memory_scope::device,
                                    sycl::access::address_space::global_space>
                       scratch_flags_ref(*scratch_flags);
-                  num_teams_done[0] = ++scratch_flags_ref;
+                  num_teams_done[0] = separate_final_reduction && n_wgroups > 1
+                                          ? 0u
+                                          : ++scratch_flags_ref;
                 }
                 sycl::group_barrier(item.get_group());
                 if (num_teams_done[0] == n_wgroups) {
@@ -208,7 +213,9 @@ class Kokkos::Impl::ParallelReduce<
                                    sycl::memory_scope::device,
                                    sycl::access::address_space::global_space>
                       scratch_flags_ref(*scratch_flags);
-                  num_teams_done[0] = ++scratch_flags_ref;
+                  num_teams_done[0] = separate_final_reduction && n_wgroups > 1
+                                          ? 0u
+                                          : ++scratch_flags_ref;
                 }
                 sycl::group_barrier(item.get_group());
                 if (num_teams_done[0] == n_wgroups) {
@@ -289,6 +296,7 @@ class Kokkos::Impl::ParallelReduce<
                       wgroup_size;
         }
 
+        partial_count = n_wgroups;
         results_ptr =
             static_cast<sycl::global_ptr<value_type>>(instance.scratch_space(
                 sizeof(value_type) * value_count * n_wgroups));
@@ -318,6 +326,10 @@ class Kokkos::Impl::ParallelReduce<
 #endif
       {
         last_reduction_event = q.submit(cgh_lambda);
+        if (separate_final_reduction && partial_count > 1)
+          last_reduction_event = SYCLReduction::final_reduction(
+              q, last_reduction_event, functor_reducer_wrapper, results_ptr,
+              device_accessible_result_ptr, value_count, partial_count);
 #ifndef KOKKOS_IMPL_SYCL_USE_IN_ORDER_QUEUES
         q.ext_oneapi_submit_barrier(
             std::vector<sycl::event>{last_reduction_event});

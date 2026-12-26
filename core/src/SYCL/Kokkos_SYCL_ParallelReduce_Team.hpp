@@ -60,7 +60,8 @@ class Kokkos::Impl::ParallelReduce<CombinedFunctorReducerType,
       const sycl::local_accessor<unsigned int> num_teams_done,
       const sycl::global_ptr<unsigned int> scratch_flags,
       const sycl::global_ptr<int32_t> scratch_locks,
-      const size_t num_scratch_locks) {
+      const size_t num_scratch_locks,
+      const bool separate_final_reduction = false) {
     auto lambda = [=](sycl::nd_item<2> item) {
       auto n_wgroups  = item.get_group_range()[1];
       int wgroup_size = item.get_local_range()[0] * item.get_local_range()[1];
@@ -114,7 +115,9 @@ class Kokkos::Impl::ParallelReduce<CombinedFunctorReducerType,
                            sycl::memory_scope::device,
                            sycl::access::address_space::global_space>
               scratch_flags_ref(*scratch_flags);
-          num_teams_done[0] = ++scratch_flags_ref;
+          num_teams_done[0] = separate_final_reduction && n_wgroups > 1
+                                  ? 0u
+                                  : ++scratch_flags_ref;
         }
         sycl::group_barrier(item.get_group());
         if (num_teams_done[0] == n_wgroups) {
@@ -165,7 +168,9 @@ class Kokkos::Impl::ParallelReduce<CombinedFunctorReducerType,
                            sycl::memory_scope::device,
                            sycl::access::address_space::global_space>
               scratch_flags_ref(*scratch_flags);
-          num_teams_done[0] = ++scratch_flags_ref;
+          num_teams_done[0] = separate_final_reduction && n_wgroups > 1
+                                  ? 0u
+                                  : ++scratch_flags_ref;
         }
         sycl::group_barrier(item.get_group());
         if (num_teams_done[0] == n_wgroups) {
@@ -293,7 +298,10 @@ class Kokkos::Impl::ParallelReduce<CombinedFunctorReducerType,
       // reduction on the values in all workgroups separately, write the
       // workgroup results back to global memory and recurse until only one
       // workgroup does the reduction and thus gets the final value.
-      auto scratch_flags = static_cast<sycl::global_ptr<unsigned int>>(
+      const bool separate_final_reduction =
+          SYCLReduction::requires_separate_final_reduction(q);
+      std::size_t partial_count = 0;
+      auto scratch_flags        = static_cast<sycl::global_ptr<unsigned int>>(
           instance.scratch_flags(sizeof(unsigned int)));
       auto cgh_lambda = [&](sycl::handler& cgh) {
         // FIXME_SYCL accessors seem to need a size greater than zero at least
@@ -319,7 +327,8 @@ class Kokkos::Impl::ParallelReduce<CombinedFunctorReducerType,
             /* device_accessible_result_ptr */ nullptr, functor_reducer_wrapper,
             value_count, league_size, team_scratch_memory_L0, scratch_size,
             shmem_begin, global_scratch_ptr, num_teams_done, scratch_flags,
-            /*scratch_locks*/ nullptr, /*num_scratch_locks*/ 0);
+            /*scratch_locks*/ nullptr, /*num_scratch_locks*/ 0,
+            separate_final_reduction);
 
         // Ensure the same kernel bundle is used both for launching and for
         // querying TeamPolicy::team_size_max/recommended.
@@ -359,13 +368,15 @@ class Kokkos::Impl::ParallelReduce<CombinedFunctorReducerType,
               wgroup_size;
         }
 
+        partial_count         = n_wgroups;
         auto reduction_lambda = create_team_reduction_lambda(
             local_mem, results_ptr, device_accessible_result_ptr,
             functor_reducer_wrapper, value_count, league_size,
             team_scratch_memory_L0, scratch_size, shmem_begin,
             global_scratch_ptr, num_teams_done, scratch_flags,
             space.impl_internal_space_instance()->m_scratch_locks,
-            space.impl_internal_space_instance()->m_num_scratch_locks);
+            space.impl_internal_space_instance()->m_num_scratch_locks,
+            separate_final_reduction);
 
 #ifndef KOKKOS_IMPL_SYCL_USE_IN_ORDER_QUEUES
         cgh.depends_on(memcpy_event);
@@ -384,6 +395,11 @@ class Kokkos::Impl::ParallelReduce<CombinedFunctorReducerType,
 #endif
       {
         last_reduction_event = q.submit(cgh_lambda);
+        if (separate_final_reduction && partial_count > 1)
+          last_reduction_event = SYCLReduction::final_reduction(
+              q, last_reduction_event, functor_reducer_wrapper,
+              static_cast<sycl::global_ptr<value_type>>(results_ptr),
+              device_accessible_result_ptr, value_count, partial_count);
 #ifndef KOKKOS_IMPL_SYCL_USE_IN_ORDER_QUEUES
         q.ext_oneapi_submit_barrier(
             std::vector<sycl::event>{last_reduction_event});

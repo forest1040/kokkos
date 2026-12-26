@@ -5,6 +5,9 @@
 #define KOKKOS_SYCL_WORKGROUP_REDUCTION_HPP
 
 #include <Kokkos_Macros.hpp>
+#include <Kokkos_BitManipulation.hpp>
+#include <algorithm>
+#include <cstdint>
 #include <cstring>  // std::memcpy
 
 namespace Kokkos::Impl::SYCLReduction {
@@ -254,6 +257,57 @@ std::enable_if_t<use_shuffle_based_algorithm<ReducerType>> workgroup_reduction(
         results_ptr[(item.get_group_linear_id())] = sg_value;
     }
   }
+}
+
+// Metal does not make a work-group's ordinary stores visible to another
+// work-group through the completion counter used by the single-kernel path.
+inline bool requires_separate_final_reduction(const sycl::queue& queue) {
+#if defined(__ACPP__) && defined(SYCL_EXT_ACPP_BACKEND_METAL)
+  return queue.get_device().get_backend() == sycl::backend::metal;
+#else
+  (void)queue;
+  return false;
+#endif
+}
+
+template <typename ValueType, typename FunctorReducerWrapper>
+sycl::event final_reduction(
+    sycl::queue& queue, const sycl::event& partial_event,
+    const FunctorReducerWrapper& functor_reducer_wrapper,
+    sycl::global_ptr<ValueType> partials, sycl::global_ptr<ValueType> result,
+    unsigned int value_count, std::size_t group_count) {
+  value_count       = std::max(value_count, 1u);
+  const auto device = queue.get_device();
+  // AdaptiveCpp reserves one uint64_t per work-item for Metal collectives.
+  const auto bytes_per_item =
+      sizeof(ValueType) * value_count + sizeof(uint64_t);
+  const auto local_memory =
+      device.get_info<sycl::info::device::local_mem_size>();
+  const auto team_size = Kokkos::bit_floor(std::min(
+      {group_count, device.get_info<sycl::info::device::max_work_group_size>(),
+       static_cast<std::size_t>(local_memory / bytes_per_item)}));
+  if (team_size == 0)
+    Kokkos::abort("Insufficient Metal local memory for SYCL reduction");
+
+  return queue.submit([&](sycl::handler& cgh) {
+    cgh.depends_on(partial_event);
+    sycl::local_accessor<ValueType> local_mem(team_size * value_count, cgh);
+    cgh.parallel_for(
+        sycl::nd_range<1>(team_size, team_size), [=](sycl::nd_item<1> item) {
+          const auto& functor_reducer = functor_reducer_wrapper.get_functor();
+          const auto& reducer         = functor_reducer.get_reducer();
+          const auto lane             = item.get_local_linear_id();
+          auto* accumulator           = &local_mem[lane * value_count];
+          reducer.copy(accumulator, &partials[lane * value_count]);
+          for (std::size_t group = lane + team_size; group < group_count;
+               group += team_size)
+            reducer.join(accumulator, &partials[group * value_count]);
+
+          sycl::group_barrier(item.get_group());
+          workgroup_reduction<>(item, local_mem, partials, result, value_count,
+                                reducer, true, team_size);
+        });
+  });
 }
 
 }  // namespace Kokkos::Impl::SYCLReduction
